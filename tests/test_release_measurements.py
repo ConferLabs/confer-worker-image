@@ -270,11 +270,11 @@ class ReleaseMeasurementTest(unittest.TestCase):
 
     self.assertEqual(measurements, {
         "mrtd": (
-            "f21e6b48743fe14c2d090078ca1197f09ae4c99438677f2c"
-            "79901ef80e2aeefe2f9a7eb6e3eb3b5047c4f1511731e5d3"),
+            "8fd75eca6224a7adfb22d3c65d41cd0e8ba0e5d9a67d97f0"
+            "84fafa9aa2c1eff61829137cfd58e7e3cdaa7602c58912c5"),
         "rtmr0": (
-            "2377fd2a773a1b859e97c82736680ce66ffe56bd09702ce2"
-            "0e0180b0f8a3278a2d521236c53355dca644b6055bc8a626"),
+            "b5e6e113adfb7fa27c0d9883774460ffc61f234e416bb9be"
+            "6f489b860c301726f7047a79e50d7d30ebe04d641ae9a703"),
         "rtmr1": (
             "cc223af4034ff1d14ba1e937b6d822b068143fc248f357d5"
             "4be99b85552d84dc7fdb69bf9259dce6a1bf01646e4c5613"),
@@ -300,8 +300,8 @@ class ReleaseMeasurementTest(unittest.TestCase):
     profile = self.measure.load_platform_profile()
 
     self.assertEqual(profile["rtmr0"], (
-        "2377fd2a773a1b859e97c82736680ce66ffe56bd09702ce2"
-        "0e0180b0f8a3278a2d521236c53355dca644b6055bc8a626"))
+        "b5e6e113adfb7fa27c0d9883774460ffc61f234e416bb9be"
+        "6f489b860c301726f7047a79e50d7d30ebe04d641ae9a703"))
     self.assertEqual(len(profile["rtmr0Fixture"]["events"]), 14)
 
   def test_platform_profile_derives_rtmr0_from_the_fixture(self):

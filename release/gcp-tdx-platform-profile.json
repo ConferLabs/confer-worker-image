@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "mrtd": "f21e6b48743fe14c2d090078ca1197f09ae4c99438677f2c79901ef80e2aeefe2f9a7eb6e3eb3b5047c4f1511731e5d3",
+  "mrtd": "8fd75eca6224a7adfb22d3c65d41cd0e8ba0e5d9a67d97f084fafa9aa2c1eff61829137cfd58e7e3cdaa7602c58912c5",
   "rtmr0Fixture": {
     "platform": {
       "provider": "GCP",
@@ -22,7 +22,7 @@
       {
         "type": 2147483658,
         "description": "configuration firmware volume",
-        "digest": "98f78a03fdbd6f31e54b65dd0518b9a043b05c700339efb71ffae8335d6d1e60395dc5b0c719d5c1ccb41af64fd88849"
+        "digest": "ff46b9e8ffb8ef8657e2004db29aba1364edcb33beddf4ac43fd6eb938019473aa887f83b28bae688fa796031bafdeb7"
       },
       {
         "type": 2147483649,
@@ -57,17 +57,17 @@
       {
         "type": 10,
         "description": "ACPI data 1",
-        "digest": "e828c43ec73e8bf887cd888d218257b453918c2dea7fba9c76344346d55c94f70a927ed0b342ba39bb88bdfae7226117"
+        "digest": "3dbaf06cd62b3c360fa4c4ad1e331d461217afaa87798c1edaeeb1ae259100a68d1da5d7abf0cfa2289de92a4d73b74b"
       },
       {
         "type": 10,
         "description": "ACPI data 2",
-        "digest": "4b7f3aadcf86c3b58eb55c5a30026cdfc89db04af2b33e3e3e063c117d08b7af34cac43038da500718d89d09d81ee418"
+        "digest": "8d3e9c6a28e2ddd9216be07a494cd3518ffcba279c343ae22a5c5e88138e16bfd4f31afee37f64fc6832abfea591f9df"
       },
       {
         "type": 10,
         "description": "ACPI data 3",
-        "digest": "b3eaba03d9fc5a068e3bd3a88a4840642d65a10df4017eb6dff01e3ee469e7acd587839cc94b29a180bca1a13e6b9cfd"
+        "digest": "5b9116bfa41d445dfe76ff476dc40f6c1d36b01c54982377bc253e1083d3b88a863c97d5fee17a2c6fa9fc95769cf06d"
       },
       {
         "type": 2147483650,
