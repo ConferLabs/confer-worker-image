@@ -22,6 +22,7 @@
       {
         "type": 2147483658,
         "description": "configuration firmware volume",
+        "source": "firmware",
         "digest": "ff46b9e8ffb8ef8657e2004db29aba1364edcb33beddf4ac43fd6eb938019473aa887f83b28bae688fa796031bafdeb7"
       },
       {
@@ -57,16 +58,19 @@
       {
         "type": 10,
         "description": "ACPI data 1",
+        "source": "host",
         "digest": "3dbaf06cd62b3c360fa4c4ad1e331d461217afaa87798c1edaeeb1ae259100a68d1da5d7abf0cfa2289de92a4d73b74b"
       },
       {
         "type": 10,
         "description": "ACPI data 2",
+        "source": "host",
         "digest": "8d3e9c6a28e2ddd9216be07a494cd3518ffcba279c343ae22a5c5e88138e16bfd4f31afee37f64fc6832abfea591f9df"
       },
       {
         "type": 10,
         "description": "ACPI data 3",
+        "source": "host",
         "digest": "5b9116bfa41d445dfe76ff476dc40f6c1d36b01c54982377bc253e1083d3b88a863c97d5fee17a2c6fa9fc95769cf06d"
       },
       {

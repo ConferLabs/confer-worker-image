@@ -23,6 +23,7 @@ MANIFEST_PATH         = Path("/run/confer/release-manifest.json")
 MANIFEST_BUNDLE_PATH  = Path("/run/confer/release-manifest.bundle.json")
 REPORTS_PATH          = Path("/sys/kernel/config/tsm/report")
 RTMR3_PATH            = Path("/sys/devices/virtual/misc/tdx_guest/measurements/rtmr3:sha384")
+EVENT_LOG_PATH        = Path("/sys/firmware/acpi/tables/data/CCEL")
 SSHD_PATH             = "/usr/sbin/sshd"
 SSHD_CONFIG           = "/etc/ssh/sshd_config"
 
@@ -35,6 +36,7 @@ ED25519_KEY_BYTES                 = len(ED25519_KEY_PREFIX) + 32
 CHALLENGE_BYTES                   = 32
 MAX_REQUEST_BYTES                 = 4 * 1024
 MAX_QUOTE_BYTES                   = 64 * 1024
+MAX_EVENT_LOG_BYTES               = 64 * 1024
 MAX_RELEASE_EVIDENCE_BYTES        = 32 * 1024
 MAX_ATTESTATION_BYTES             = 256 * 1024
 REQUEST_TIMEOUT_SECONDS           = 5
@@ -288,6 +290,19 @@ def create_quote(report_data: bytes, reports_path: Path | None = None) -> bytes:
     entry.rmdir()
 
 
+def read_event_log(path: Path | None = None) -> bytes:
+  """Returns the firmware's CC event log without the 0xFF fill after it.
+
+  The ACPI CCEL table exposes the whole log area, whose unused tail is 0xFF.
+  """
+  if path is None:
+    path = EVENT_LOG_PATH
+  event_log = path.read_bytes().rstrip(b"\xff")
+  if not event_log or len(event_log) > MAX_EVENT_LOG_BYTES:
+    raise WorkerError("CC event log size is invalid")
+  return event_log
+
+
 def extend_register(path: Path, digest: bytes) -> None:
   descriptor = os.open(path, os.O_WRONLY)
   try:
@@ -340,6 +355,7 @@ def create_attestation(request: bytes) -> bytes:
       "hostKey": host_key,
       "clientKey": format_public_key(client_key_blob),
       "quote": encode_urlsafe(create_quote(report_data)),
+      "ccel": encode_urlsafe(read_event_log()),
       "manifest": read_release_evidence(MANIFEST_PATH),
       "manifestBundle": read_release_evidence(MANIFEST_BUNDLE_PATH),
   }

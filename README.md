@@ -23,10 +23,11 @@ work after a randomly selected 18–20-hour window so workers rotate gradually.
    SSH client key.
 3. The worker extends RTMR3, which is zero at boot, with a digest of this
    reservation's challenge and both SSH keys, then returns a hardware
-   attestation quote, its ephemeral SSH host key, and its exact Sigstore
-   manifest and inclusion bundle from instance metadata.
-4. The proxy verifies the quote, signed measurements, signing identity, and
-   inclusion proof before beginning SSH on the same connection.
+   attestation quote, the firmware's CC event log, its ephemeral SSH host key,
+   and its exact Sigstore manifest and inclusion bundle from instance metadata.
+4. The proxy verifies the quote, the event log against the signed RTMR0
+   template, the other signed measurements, signing identity, and inclusion
+   proof before beginning SSH on the same connection.
 5. OpenSSH accepts only the attested client key and disables passwords, PTYs,
    forwarding, and user startup files. The single attested connection may
    carry up to nine concurrent channels: eight document extractions alongside
@@ -71,22 +72,30 @@ make prepare-release
 ```
 
 The build produces `mkosi.output/confer-worker-image_<version>.raw` and a
-Compute Engine archive named `confer-worker-image_<version>.tar.gz`.
+Compute Engine archive named `confer-worker-image_<version>.tar.gz`. The UKI is
+assembled on systemd-stub 259.9, which `make build` fetches from the pinned
+Ubuntu snapshot and checks against its SHA-256.
 
 The release workflow additionally runs `sudo make test-linux-policy` on Linux.
 
 ## Measurements and releases
 
+The proxy accepts a worker only when its image matches the signed release
+exactly: the UKI, its kernel, initrd, and command line, and everything the boot
+stub loads.
+
 The release workflow derives every signed measurement from checked-in inputs:
 
-- MRTD and RTMR0 use the reviewed GCP firmware value and normalized CCEL event
-  fixture in the checked-in platform profile;
-- RTMR1 is calculated from the disk's GPT, fallback UKI, embedded Linux EFI
-  application, and EDK2 boot transcript; and
-- RTMR2 is empty for this direct-UKI boot configuration.
+- MRTD and RTMR0 replay the normalized CCEL fixture in the checked-in platform
+  profile, which also yields the signed RTMR0 template: exact digests for fixed
+  events, and the source for events supplied by the platform firmware and
+  host;
+- RTMR1 is calculated from the disk's GPT, fallback UKI, and EDK2 boot
+  transcript; and
+- RTMR2 replays systemd-stub's measurement of every UKI section it loads.
 
-`scripts/measure-release-image` validates the disk and emits the four
-measurements. A reviewer can reproduce them with:
+`scripts/measure-release-image` validates the disk and emits the measurements
+and RTMR0 template. A reviewer can reproduce them with:
 
 ```bash
 nix develop --command scripts/measure-release-image \

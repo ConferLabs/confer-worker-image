@@ -50,6 +50,27 @@ class ImageContractTest(unittest.TestCase):
         "UsePAM no",
     }.issubset(ssh))
 
+  def test_worker_listener_can_read_the_event_log(self):
+    listener = read("mkosi.skeleton/usr/local/libexec/confer-worker-listener")
+    self.assertIn('Path("/sys/firmware/acpi/tables/data/CCEL")', listener)
+
+    # The ACPI table is root-only and ProtectKernelTunables= leaves /sys
+    # readable; hiding any part of /sys would hide the event log.
+    service = directives(
+        "mkosi.skeleton/etc/systemd/system/confer-worker.service")
+    self.assertIn("User=root", service)
+    self.assertIn("ProtectKernelTunables=yes", service)
+    self.assertFalse([
+        line
+        for line in service
+        if line.startswith((
+            "InaccessiblePaths=",
+            "TemporaryFileSystem=",
+            "BindPaths=",
+            "BindReadOnlyPaths=",
+        ))
+    ])
+
   def test_health_endpoint_is_separate_and_bounded(self):
     socket_unit = set(directives(
         "mkosi.skeleton/etc/systemd/system/confer-worker-health.socket"))
@@ -174,6 +195,49 @@ class ImageContractTest(unittest.TestCase):
       self.assertIn("https://snapshot.ubuntu.com/ubuntu/20261022T000000Z/", source)
       self.assertIn("signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg", source)
 
+  def test_systemd_stub_is_pinned(self):
+    makefile = set(directives("Makefile"))
+    self.assertTrue({
+        "SYSTEMD_STUB_SNAPSHOT := https://snapshot.ubuntu.com/ubuntu/20261022T000000Z",
+        "SYSTEMD_STUB_PACKAGE := systemd-boot-efi_259.9-0ubuntu0.1_amd64.deb",
+        "SYSTEMD_STUB_PACKAGE_SHA256 := d36e67be760f93c7dbca2e865667d7b235653c1843d83aa7e21d35ace52905e3",
+        "SYSTEMD_STUB_SHA256 := e3b63f011902bc1b31d6a00bdb5b0dac72526aae882a4807e85a45d49f6e2306",
+        "SYSTEMD_STUB := .systemd-stub/tree/usr/lib/systemd/boot/efi/linuxx64.efi.stub",
+        "build: $(SYSTEMD_STUB)",
+        "echo '$(SYSTEMD_STUB_SHA256)  $(SYSTEMD_STUB)' | sha256sum --check --strict --quiet",
+    }.issubset(makefile))
+    self.assertIn(
+        "$(SYSTEMD_STUB_SNAPSHOT)/pool/universe/s/systemd/$(SYSTEMD_STUB_PACKAGE)",
+        makefile)
+    self.assertIn("ExtraTrees=.systemd-stub/tree", directives("mkosi.conf"))
+    self.assertIn(".systemd-stub/", directives(".gitignore"))
+
+    magic = "#### LoaderInfo: systemd-stub 259.9-0ubuntu0.1 ####"
+    self.assertIn(
+        f'SYSTEMD_STUB_MAGIC = b"{magic}"',
+        read("scripts/measure-release-image"))
+    self.assertIn(f"'{magic}'", read("tests/validate-gcp-image.sh"))
+
+  def test_kernel_command_line_hides_efi_variables_and_keeps_verity(self):
+    command_lines = [
+        line.removeprefix("KernelCommandLine=").split()
+        for line in directives("mkosi.conf")
+        if line.startswith("KernelCommandLine=")
+    ]
+    self.assertEqual(len(command_lines), 1)
+    self.assertIn("efi=noruntime", command_lines[0])
+    # mkosi appends roothash= only when the command line has no root=.
+    self.assertFalse([
+        argument
+        for argument in command_lines[0]
+        if argument.startswith(("root=", "roothash=", "systemd.verity"))
+    ])
+
+    validation = read("tests/validate-gcp-image.sh")
+    self.assertIn("[[:space:]]efi=noruntime[[:space:]]", validation)
+    self.assertIn('uuid_from_hex "${root_hash:0:32}"', validation)
+    self.assertIn('uuid_from_hex "${root_hash:32:32}"', validation)
+
   def test_runtime_state_is_ephemeral(self):
     image = set(directives("mkosi.conf"))
     self.assertTrue({
@@ -214,7 +278,25 @@ class ImageContractTest(unittest.TestCase):
             "integrityMonitoring": True,
         },
     })
-    self.assertEqual(len(profile["rtmr0Fixture"]["events"]), 14)
+    events = profile["rtmr0Fixture"]["events"]
+    self.assertEqual(len(events), 14)
+    self.assertTrue(all(len(event["digest"]) == 96 for event in events))
+
+    # The configuration firmware volume and ACPI events carry a source instead
+    # of a digest; every other event, including the boot variables, is pinned
+    # to its digest.
+    self.assertEqual(
+        [
+            (event["description"], event["source"])
+            for event in events
+            if "source" in event
+        ],
+        [
+            ("configuration firmware volume", "firmware"),
+            ("ACPI data 1", "host"),
+            ("ACPI data 2", "host"),
+            ("ACPI data 3", "host"),
+        ])
 
   def test_release_workflow_signs_and_publishes_immutably(self):
     workflow = read(".github/workflows/release.yml")

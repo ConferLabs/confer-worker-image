@@ -89,6 +89,7 @@ class WorkerListenerTest(unittest.TestCase):
     client_key = create_ed25519_key(100)
     manifest = '{"artifactType":"confer-worker-image"}\n\n'
     bundle = '{"mediaType":"application/vnd.dev.sigstore.bundle+json"}\n'
+    event_log = b"TCG_EfiSpecIDEvent\x00\xff\x01event"
 
     with tempfile.TemporaryDirectory() as directory:
       root = Path(directory)
@@ -96,11 +97,13 @@ class WorkerListenerTest(unittest.TestCase):
       authorized_keys_path = root / "authorized_keys"
       manifest_path = root / "manifest.json"
       bundle_path = root / "bundle.json"
+      event_log_path = root / "CCEL"
       host_key_path.write_text(
           f"{format_public_key(host_key)} ignored-comment\n",
           encoding="ascii")
       manifest_path.write_text(manifest, encoding="utf-8")
       bundle_path.write_text(bundle, encoding="utf-8")
+      event_log_path.write_bytes(event_log + b"\xff" * 4096)
 
       register = FakeRegister()
       reservation = hashlib.sha384(
@@ -118,6 +121,7 @@ class WorkerListenerTest(unittest.TestCase):
           patch.object(self.listener, "AUTHORIZED_KEYS_PATH", authorized_keys_path),
           patch.object(self.listener, "MANIFEST_PATH", manifest_path),
           patch.object(self.listener, "MANIFEST_BUNDLE_PATH", bundle_path),
+          patch.object(self.listener, "EVENT_LOG_PATH", event_log_path),
           patch.object(self.listener, "extend_register", register.extend),
           patch.object(self.listener, "read_register", register.read),
           patch.object(
@@ -154,6 +158,7 @@ class WorkerListenerTest(unittest.TestCase):
           "hostKey": format_public_key(host_key),
           "clientKey": format_public_key(client_key),
           "quote": self.listener.encode_urlsafe(b"tdx-quote"),
+          "ccel": self.listener.encode_urlsafe(event_log),
           "manifest": manifest,
           "manifestBundle": bundle,
       })
@@ -289,6 +294,63 @@ class WorkerListenerTest(unittest.TestCase):
         with self.subTest(size=len(value)), self.assertRaises(
             self.listener.WorkerError):
           self.listener.read_release_evidence(path)
+
+  def test_event_log_drops_the_unused_log_area_and_is_bounded(self):
+    maximum = self.listener.MAX_EVENT_LOG_BYTES
+    with tempfile.TemporaryDirectory() as directory:
+      path = Path(directory) / "CCEL"
+      for stored, expected in [
+          (b"\x01\xff\x02" + b"\xff" * 65536, b"\x01\xff\x02"),
+          (b"events", b"events"),
+          (bytes(maximum) + b"\xff" * 4096, bytes(maximum)),
+      ]:
+        path.write_bytes(stored)
+        with self.subTest(size=len(expected)):
+          self.assertEqual(self.listener.read_event_log(path), expected)
+      for stored in [
+          b"",
+          b"\xff" * 4096,
+          bytes(maximum + 1) + b"\xff",
+      ]:
+        path.write_bytes(stored)
+        with self.subTest(size=len(stored)), self.assertRaisesRegex(
+            self.listener.WorkerError,
+            "CC event log size"):
+          self.listener.read_event_log(path)
+
+  def test_attestation_response_stays_within_its_cap(self):
+    challenge = bytes(range(32))
+    client_key = create_ed25519_key(100)
+
+    with tempfile.TemporaryDirectory() as directory:
+      root = Path(directory)
+      host_key_path = root / "host-key.pub"
+      manifest_path = root / "manifest.json"
+      event_log_path = root / "CCEL"
+      host_key_path.write_text(
+          format_public_key(create_ed25519_key(10)),
+          encoding="ascii")
+      manifest_path.write_text(
+          '"' * self.listener.MAX_RELEASE_EVIDENCE_BYTES,
+          encoding="utf-8")
+      event_log_path.write_bytes(bytes(self.listener.MAX_EVENT_LOG_BYTES))
+
+      with (
+          patch.object(self.listener, "HOST_KEY_PATH", host_key_path),
+          patch.object(self.listener, "AUTHORIZED_KEYS_PATH", root / "authorized_keys"),
+          patch.object(self.listener, "MANIFEST_PATH", manifest_path),
+          patch.object(self.listener, "MANIFEST_BUNDLE_PATH", manifest_path),
+          patch.object(self.listener, "EVENT_LOG_PATH", event_log_path),
+          patch.object(self.listener, "record_reservation"),
+          patch.object(
+              self.listener,
+              "create_quote",
+              return_value=bytes(self.listener.MAX_QUOTE_BYTES)),
+      ):
+        with self.assertRaisesRegex(
+            self.listener.WorkerError,
+            "Attestation response size"):
+          self.listener.create_attestation(create_request(challenge, client_key))
 
   def test_quote_is_bounded_and_report_entry_is_removed(self):
     report_data = bytes(64)

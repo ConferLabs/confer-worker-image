@@ -24,14 +24,59 @@ PE32_PLUS_MAGIC = 0x20b
 PE32_PLUS_HEADER_BYTES = 112
 PE_SECTION_HEADER_BYTES = 40
 SECURITY_DIRECTORY_INDEX = 4
+BASE_RELOCATION_DIRECTORY_INDEX = 5
+BASE_RELOCATION_WIDTHS = {3: 4, 10: 8}
 PLATFORM_PROFILE_PATH = (
     Path(__file__).resolve().parent.parent
     / "release/gcp-tdx-platform-profile.json")
+RTMR0_EVENT_SOURCES = frozenset({"firmware", "host"})
 
 # The transcript is pinned to EDK2 commit 0f3867fa6ef0553e26c42f7d71ff6bdb98429742:
 # SecurityPkg/Library/DxeTpm2MeasureBootLib/DxeTpm2MeasureBootLib.c and
 # OvmfPkg/Tcg/TdTcg2Dxe/MeasureBootPeCoff.c. PE validation follows
 # MdePkg/Library/BasePeCoffLib/BasePeCoff.c at the same commit.
+
+# RTMR2 is pinned to systemd-stub v259.9 (Ubuntu 259.9-0ubuntu0.1 carries no
+# src/boot patches), booted with Secure Boot off and nothing on the ESP besides
+# the UKI. The stub extends PCR 11 with every unified section it finds, in the
+# order of src/fundamental/uki.h, as two events: the NUL-terminated name and the
+# section's VirtualSize bytes as loaded (src/boot/stub.c measure_sections). It
+# measures into the CC protocol, which maps PCRs 8-15 to RTMR2, as well as the
+# vTPM (src/boot/measure.c tpm_log_ipl_event). With the vTPM present, Linux's
+# own EFI stub measures only into the vTPM, so RTMR2 holds exactly these events.
+# Anything else the stub would use changes a register: a command line from load
+# options, credentials, and extensions extend RTMR2, and addons are loaded with
+# LoadImage(), which the firmware measures into RTMR1.
+SYSTEMD_STUB_MAGIC = b"#### LoaderInfo: systemd-stub 259.9-0ubuntu0.1 ####"
+UNIFIED_SECTIONS = (
+    b".linux",
+    b".osrel",
+    b".cmdline",
+    b".initrd",
+    b".ucode",
+    b".splash",
+    b".dtb",
+    b".uname",
+    b".sbat",
+    b".pcrsig",
+    b".pcrpkey",
+    b".profile",
+    b".dtbauto",
+    b".hwids",
+    b".efifw",
+)
+# The others select profiles, device trees, or firmware, or carry payloads this
+# image does not use, so a UKI with any of them is refused rather than modeled.
+MODELED_UNIFIED_SECTIONS = frozenset({
+    b".linux",
+    b".osrel",
+    b".cmdline",
+    b".initrd",
+    b".ucode",
+    b".uname",
+    b".sbat",
+})
+REQUIRED_UNIFIED_SECTIONS = (b".linux", b".cmdline", b".initrd")
 
 
 class ReleaseMeasurementError(Exception):
@@ -54,6 +99,7 @@ class PeImage:
   number_of_directories: int
   sections: tuple[PeSection, ...]
   size_of_headers: int
+  size_of_image: int
 
 
 def reject_duplicate_fields(
@@ -143,11 +189,21 @@ def load_platform_profile(path: Path = PLATFORM_PROFILE_PATH) -> dict:
   if not isinstance(events, list) or not events:
     raise ReleaseMeasurementError("RTMR0 fixture events are invalid")
   rtmr0 = bytes(SHA384_BYTES)
+  template = []
   for event in events:
-    event = require_exact_keys(
-        event,
-        {"type", "description", "digest"},
-        "RTMR0 fixture event")
+    if not isinstance(event, dict) or "source" not in event:
+      event = require_exact_keys(
+          event,
+          {"type", "description", "digest"},
+          "RTMR0 fixture event")
+    else:
+      event = require_exact_keys(
+          event,
+          {"type", "description", "source", "digest"},
+          "RTMR0 fixture event")
+      if event["source"] not in RTMR0_EVENT_SOURCES:
+        raise ReleaseMeasurementError(
+            "RTMR0 fixture event source is invalid")
     if (type(event["type"]) is not int
         or event["type"] < 0
         or event["type"] > 0xffffffff):
@@ -162,7 +218,19 @@ def load_platform_profile(path: Path = PLATFORM_PROFILE_PATH) -> dict:
             SHA384_BYTES,
             "RTMR0 fixture event digest")
     ).digest()
-  return profile | {"rtmr0": rtmr0.hex()}
+
+    # A sourced event is published by source alone: the verifier accepts any
+    # digest that source produces, while rtmr0 replays the captured one.
+    template_event = {
+        "type": event["type"],
+        "description": event["description"],
+    }
+    if "source" in event:
+      template_event["source"] = event["source"]
+    else:
+      template_event["digest"] = event["digest"]
+    template.append(template_event)
+  return profile | {"rtmr0": rtmr0.hex(), "rtmr0Events": template}
 
 
 def run(command: list[str]) -> subprocess.CompletedProcess[bytes]:
@@ -461,7 +529,8 @@ def parse_pe_image(image: bytes, description: str) -> PeImage:
       data_directories,
       number_of_directories,
       tuple(sections),
-      size_of_headers)
+      size_of_headers,
+      size_of_image)
 
 
 def calculate_authenticode_digest(image: bytes, description: str) -> bytes:
@@ -526,12 +595,158 @@ def calculate_authenticode_digest(image: bytes, description: str) -> bytes:
   return hasher.digest()
 
 
+def get_stub_section_name(section: PeSection) -> bytes:
+  # systemd-stub compares at most the eight name bytes, up to the first NUL.
+  return section.name.split(b"\0", 1)[0]
+
+
+def get_loaded_section(image: bytes, section: PeSection) -> bytes:
+  # The firmware copies at most SizeOfRawData bytes and zero-fills the rest of
+  # VirtualSize.
+  copied = min(section.virtual_size, section.raw_size)
+  return (
+      image[section.raw_offset:section.raw_offset + copied]
+      + bytes(section.virtual_size - copied))
+
+
+def get_loaded_range(section: PeSection) -> tuple[int, int]:
+  size = section.virtual_size if section.virtual_size else section.raw_size
+  return section.virtual_address, section.virtual_address + size
+
+
+def get_data_directory(image: bytes,
+                       pe   : PeImage,
+                       index: int) -> tuple[int, int]:
+  if pe.number_of_directories <= index:
+    return 0, 0
+  return struct.unpack_from("<II", image, pe.data_directories + index * 8)
+
+
+def get_base_relocation_targets(image      : bytes,
+                                pe         : PeImage,
+                                description: str) -> list[tuple[int, int]]:
+  address, size = get_data_directory(
+      image,
+      pe,
+      BASE_RELOCATION_DIRECTORY_INDEX)
+  if size == 0:
+    return []
+
+  containing = [
+      section
+      for section in pe.sections
+      if section.virtual_address <= address
+      and address + size <= section.virtual_address + min(
+          section.virtual_size,
+          section.raw_size)
+  ]
+  if len(containing) != 1:
+    raise ReleaseMeasurementError(
+        f"{description} base relocation table is invalid")
+  offset = (
+      containing[0].raw_offset + address - containing[0].virtual_address)
+  table = image[offset:offset + size]
+
+  targets = []
+  position = 0
+  while position < size:
+    if size - position < 8:
+      raise ReleaseMeasurementError(
+          f"{description} base relocation table is invalid")
+    page, block_size = struct.unpack_from("<II", table, position)
+    if (block_size < 8
+        or block_size % 2 != 0
+        or block_size > size - position):
+      raise ReleaseMeasurementError(
+          f"{description} base relocation table is invalid")
+    for entry_offset in range(position + 8, position + block_size, 2):
+      entry = struct.unpack_from("<H", table, entry_offset)[0]
+      relocation_type = entry >> 12
+      if relocation_type == 0:
+        continue
+      width = BASE_RELOCATION_WIDTHS.get(relocation_type)
+      if width is None:
+        raise ReleaseMeasurementError(
+            f"{description} has an unsupported base relocation")
+      target = page + (entry & 0xfff)
+      targets.append((target, target + width))
+    position += block_size
+  return targets
+
+
+def get_stub_measured_sections(uki: bytes) -> list[tuple[bytes, bytes]]:
+  pe = parse_pe_image(uki, "EFI fallback UKI")
+
+  magic = [
+      section
+      for section in pe.sections
+      if get_stub_section_name(section) == b".sdmagic"
+  ]
+  if (len(magic) != 1
+      or get_loaded_section(uki, magic[0]).rstrip(b"\0")
+      != SYSTEMD_STUB_MAGIC):
+    raise ReleaseMeasurementError(
+        "EFI fallback UKI is not built on the pinned systemd-stub")
+
+  unified = {}
+  for section in pe.sections:
+    name = get_stub_section_name(section)
+    if name not in UNIFIED_SECTIONS:
+      continue
+    if name not in MODELED_UNIFIED_SECTIONS:
+      raise ReleaseMeasurementError(
+          f"EFI fallback UKI has an unsupported {name.decode('ascii')} section")
+    if name in unified:
+      raise ReleaseMeasurementError(
+          f"EFI fallback UKI has more than one {name.decode('ascii')} section")
+    unified[name] = section
+  for name in REQUIRED_UNIFIED_SECTIONS:
+    if name not in unified:
+      raise ReleaseMeasurementError(
+          f"EFI fallback UKI has no {name.decode('ascii')} section")
+
+  # The stub measures the sections as loaded, so they must be exactly the file
+  # bytes: inside the image, overlapping no other section, and never patched by
+  # a base relocation.
+  relocations = get_base_relocation_targets(uki, pe, "EFI fallback UKI")
+  measured = []
+  for name in UNIFIED_SECTIONS:
+    section = unified.get(name)
+    if section is None:
+      continue
+    start = section.virtual_address
+    end = start + section.virtual_size
+    if (section.virtual_size == 0
+        or start < pe.size_of_headers
+        or end > pe.size_of_image
+        or any(
+            other is not section
+            and get_loaded_range(other)[0] < end
+            and start < get_loaded_range(other)[1]
+            for other in pe.sections)
+        or any(
+            target_start < end and start < target_end
+            for target_start, target_end in relocations)):
+      raise ReleaseMeasurementError(
+          f"EFI fallback UKI {name.decode('ascii')} section layout is invalid")
+    measured.append((name, get_loaded_section(uki, section)))
+  return measured
+
+
+def calculate_stub_event_digests(uki: bytes) -> list[bytes]:
+  digests = []
+  for name, data in get_stub_measured_sections(uki):
+    digests.append(hashlib.sha384(name + b"\0").digest())
+    digests.append(hashlib.sha384(data).digest())
+  return digests
+
+
 def extract_embedded_linux_image(uki: bytes) -> bytes:
   pe = parse_pe_image(uki, "EFI fallback UKI")
   sections = [
       section
       for section in pe.sections
-      if section.name.rstrip(b"\0") == b".linux"
+      if get_stub_section_name(section) == b".linux"
   ]
   if len(sections) != 1:
     raise ReleaseMeasurementError(
@@ -545,16 +760,19 @@ def extract_embedded_linux_image(uki: bytes) -> bytes:
       section.raw_offset:section.raw_offset + section.virtual_size]
 
 
-def get_efi_application_digests(uki: Path) -> tuple[bytes, bytes]:
-  uki_image = uki.read_bytes()
-  uki_digest = calculate_authenticode_digest(
-      uki_image,
-      "EFI fallback UKI")
-  linux_image = extract_embedded_linux_image(uki_image)
-  linux_digest = calculate_authenticode_digest(
-      linux_image,
-      "Embedded .linux EFI application")
-  return uki_digest, linux_digest
+def validate_embedded_linux_image(uki: bytes) -> None:
+  # With Secure Boot off, systemd-stub copies the kernel into memory itself
+  # rather than through LoadImage(), and refuses a kernel that needs base
+  # relocations (src/boot/linux.c linux_exec, src/boot/pe.c verify_pe).
+  linux_image = extract_embedded_linux_image(uki)
+  pe = parse_pe_image(linux_image, "Embedded .linux EFI application")
+  if (pe.number_of_directories <= BASE_RELOCATION_DIRECTORY_INDEX
+      or get_data_directory(
+          linux_image,
+          pe,
+          BASE_RELOCATION_DIRECTORY_INDEX)[1] != 0):
+    raise ReleaseMeasurementError(
+        "Embedded .linux EFI application cannot be loaded by systemd-stub")
 
 
 def extend(register: bytes, event_digest: bytes) -> bytes:
@@ -567,16 +785,14 @@ def hash_and_extend(register: bytes, event: bytes) -> bytes:
   return extend(register, hashlib.sha384(event).digest())
 
 
-def calculate_measurements(gpt_event_digest: bytes,
+def calculate_measurements(gpt_event_digest       : bytes,
                            uki_authenticode_digest: bytes,
-                           linux_authenticode_digest: bytes,
-                           platform_profile_path: Path = PLATFORM_PROFILE_PATH
-                           ) -> dict[str, str]:
+                           stub_event_digests     : list[bytes],
+                           platform_profile_path  : Path = PLATFORM_PROFILE_PATH
+                           ) -> dict[str, object]:
   # The pinned EDK2 TDVF source emits this transcript for the first successful
-  # disk boot:
-  # OnReadyToBoot action, separator, GPT, fallback UKI, embedded Linux EFI
-  # application, and the two OnExitBootServices actions. RTMR extends are
-  # SHA384(old || event_digest).
+  # disk boot: OnReadyToBoot action, separator, GPT, fallback UKI, and the two
+  # OnExitBootServices actions. RTMR extends are SHA384(old || event_digest).
   rtmr1 = bytes(SHA384_BYTES)
   rtmr1 = hash_and_extend(
       rtmr1,
@@ -584,21 +800,28 @@ def calculate_measurements(gpt_event_digest: bytes,
   rtmr1 = hash_and_extend(rtmr1, bytes(4))
   rtmr1 = extend(rtmr1, gpt_event_digest)
   rtmr1 = extend(rtmr1, uki_authenticode_digest)
-  rtmr1 = extend(rtmr1, linux_authenticode_digest)
   rtmr1 = hash_and_extend(rtmr1, b"Exit Boot Services Invocation")
   rtmr1 = hash_and_extend(
       rtmr1,
       b"Exit Boot Services Returned with Success")
+
+  if not stub_event_digests:
+    raise ReleaseMeasurementError("systemd-stub measured nothing")
+  rtmr2 = bytes(SHA384_BYTES)
+  for event_digest in stub_event_digests:
+    rtmr2 = extend(rtmr2, event_digest)
+
   platform_profile = load_platform_profile(platform_profile_path)
   return {
       "mrtd": platform_profile["mrtd"],
       "rtmr0": platform_profile["rtmr0"],
+      "rtmr0Events": platform_profile["rtmr0Events"],
       "rtmr1": rtmr1.hex(),
-      "rtmr2": bytes(SHA384_BYTES).hex(),
+      "rtmr2": rtmr2.hex(),
   }
 
 
-def measure_image(image: Path) -> dict[str, str]:
+def measure_image(image: Path) -> dict[str, object]:
   if image.is_symlink() or not image.is_file():
     raise ReleaseMeasurementError(f"Disk image does not exist: {image}")
   partition_table = get_partition_table(image)
@@ -608,13 +831,14 @@ def measure_image(image: Path) -> dict[str, str]:
       get_gpt_event_data(image, sector_size)).digest()
 
   with tempfile.TemporaryDirectory() as directory:
-    uki = Path(directory) / "BOOTX64.EFI"
-    copy_uki(image, esp_offset, uki)
-    uki_digest, linux_digest = get_efi_application_digests(uki)
+    uki_path = Path(directory) / "BOOTX64.EFI"
+    copy_uki(image, esp_offset, uki_path)
+    uki = uki_path.read_bytes()
+  validate_embedded_linux_image(uki)
   return calculate_measurements(
       gpt_event_digest,
-      uki_digest,
-      linux_digest)
+      calculate_authenticode_digest(uki, "EFI fallback UKI"),
+      calculate_stub_event_digests(uki))
 
 
 def main(arguments: list[str]) -> int:

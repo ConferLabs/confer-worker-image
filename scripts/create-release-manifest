@@ -14,9 +14,18 @@ if [[ ! "$image_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z.-]*)?
   exit 1
 fi
 jq -e '
+  def sha384: type == "string" and test("^[0-9a-f]{96}$");
   type == "object"
-  and keys == ["mrtd", "rtmr0", "rtmr1", "rtmr2"]
-  and all(.[]; type == "string" and test("^[0-9a-f]{96}$"))
+  and keys == ["mrtd", "rtmr0", "rtmr0Events", "rtmr1", "rtmr2"]
+  and all(.mrtd, .rtmr0, .rtmr1, .rtmr2; sha384)
+  and (.rtmr0Events | type == "array" and length > 0)
+  and all(.rtmr0Events[];
+    type == "object"
+    and (.type | type == "number" and . == floor and . >= 0 and . <= 4294967295)
+    and (.description | type == "string" and length > 0)
+    and ((keys == ["description", "digest", "type"] and (.digest | sha384))
+      or (keys == ["description", "source", "type"]
+        and (.source | IN("firmware", "host")))))
 ' <<< "$measurements" > /dev/null
 
 jq \

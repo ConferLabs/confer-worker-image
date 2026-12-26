@@ -2,6 +2,7 @@ mkosi.cache/
 mkosi.output/
 .m2/
 .gcp-stage/
+.systemd-stub/
 *.raw
 *.qcow2
 *.tar.gz
